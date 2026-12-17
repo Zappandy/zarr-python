@@ -5,6 +5,8 @@ import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
+import numpy as np
+
 from zarr.abc.codec import GetResult, SupportsSyncCodec, _codec_supports_sync
 from zarr.core.indexing import is_scalar
 
@@ -119,6 +121,22 @@ def scatter_chunk(
 _SCATTER_IN_THREAD_MIN_BYTES = 1 << 20  # 1 MiB
 
 
+def _selection_size(shape: tuple[int, ...], selection: SelectorTuple) -> int:
+    """Number of elements of an array of `shape` that `selection` addresses.
+
+    Slices and integers are counted without touching data; anything else
+    (integer or boolean arrays) is applied to a zero-stride view.
+    """
+    sel = selection if isinstance(selection, tuple) else (selection,)
+    if all(isinstance(s, (slice, int)) for s in sel) and len(sel) <= len(shape):
+        n = 1
+        for s, dim in zip(sel, shape, strict=False):
+            if isinstance(s, slice):
+                n *= len(range(*s.indices(dim)))
+        return n * math.prod(shape[len(sel) :])
+    return int(np.broadcast_to(np.empty((), dtype=np.uint8), shape)[selection].size)
+
+
 async def scatter_chunks(
     chunks: Sequence[tuple[NDBuffer | None, ArraySpec, SelectorTuple | None, SelectorTuple]],
     out: NDBuffer,
@@ -155,10 +173,9 @@ async def scatter_chunks(
             )
         return tuple(results)
 
-    # upper bound: a present chunk is copied at most whole, a missing one is filled
+    # the bytes written into `out`: the selected region, not the whole chunk
     nbytes = out.dtype.itemsize * sum(
-        math.prod(chunk_spec.shape if chunk_array is None else chunk_array.shape)
-        for chunk_array, chunk_spec, *_ in chunks
+        _selection_size(out.shape, out_selection) for *_, out_selection in chunks
     )
     if nbytes < _SCATTER_IN_THREAD_MIN_BYTES:
         return _scatter_all()

@@ -159,6 +159,63 @@ def test_async_read_scatter_off_event_loop(
     assert not any(copies_on_loop)
 
 
+@pytest.mark.parametrize(
+    ("shape", "selection", "expected"),
+    [
+        ((8, 8), (slice(None), slice(None)), 64),
+        ((8, 8), (slice(1, 7), 3), 6),
+        ((8, 8), (slice(None, None, 3),), 24),
+        ((8, 8), (np.array([0, 2, 5]), slice(0, 4)), 12),
+        ((8, 8), (np.array([0, 2]), np.array([1, 3])), 2),
+        ((8, 8), (Ellipsis, 0), 8),
+        ((8, 8), (slice(9, 12), slice(None)), 0),
+    ],
+)
+def test_selection_size(shape: tuple[int, ...], selection: Any, expected: int) -> None:
+    from zarr.core.chunk_utils import _selection_size
+
+    assert _selection_size(shape, selection) == expected
+    assert np.empty(shape)[selection].size == expected
+
+
+def test_scatter_cutoff_counts_selected_bytes(
+    pipeline_class: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cutoff counts the bytes copied into the output, not the chunk size.
+
+    A column of a large chunk is a small copy, so it stays on the loop; a whole
+    chunk is a large copy, so it goes to a thread.
+    """
+    monkeypatch.setattr("zarr.abc.store._store_supports_sync_io", lambda store: False)
+
+    # one 2 MiB chunk: above the 1 MiB cutoff when read whole
+    arr = zarr.create_array(MemoryStore(), shape=(512, 512), chunks=(512, 512), dtype="float64")
+    data = np.arange(512 * 512, dtype="float64").reshape(512, 512)
+    arr[:] = data
+
+    copies_on_loop: list[bool] = []
+    real_setitem = CPUNDBuffer.__setitem__
+
+    def traced_setitem(self: CPUNDBuffer, key: Any, value: Any) -> None:
+        try:
+            asyncio.get_running_loop()
+            copies_on_loop.append(True)
+        except RuntimeError:
+            copies_on_loop.append(False)
+        real_setitem(self, key, value)
+
+    monkeypatch.setattr(CPUNDBuffer, "__setitem__", traced_setitem)
+
+    np.testing.assert_array_equal(arr[:, 5], data[:, 5])
+    assert copies_on_loop
+    assert all(copies_on_loop)
+
+    copies_on_loop.clear()
+    np.testing.assert_array_equal(arr[:], data)
+    assert copies_on_loop
+    assert not any(copies_on_loop)
+
+
 # ---------------------------------------------------------------------------
 # write_empty_chunks / read_missing_chunks config tests
 # ---------------------------------------------------------------------------
