@@ -116,8 +116,8 @@ def scatter_chunk(
     return GetResult(status="present")
 
 
-# A thread hop costs about as much as copying 1-2 MiB, and a smaller copy does
-# not hold the event loop long enough to slow down other readers.
+# Handing a copy to a worker thread has a fixed cost, and the thread may wait
+# behind decodes in the same pool. Smaller copies are cheaper on the loop.
 _SCATTER_IN_THREAD_MIN_BYTES = 1 << 20  # 1 MiB
 
 
