@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 
 from zarr.abc.codec import GetResult, SupportsSyncCodec, _codec_supports_sync
-from zarr.core.indexing import is_scalar
+from zarr.core.indexing import is_integer, is_scalar, slice_to_range
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -124,15 +124,16 @@ _SCATTER_IN_THREAD_MIN_BYTES = 1 << 20  # 1 MiB
 def _selection_size(shape: tuple[int, ...], selection: SelectorTuple) -> int:
     """Number of elements of an array of `shape` that `selection` addresses.
 
-    Slices and integers are counted without touching data; anything else
-    (integer or boolean arrays) is applied to a zero-stride view.
+    Slices and integers are counted without touching data. Anything else
+    (integer or boolean arrays) is applied to a zero-stride view, which
+    allocates one byte per selected element.
     """
     sel = selection if isinstance(selection, tuple) else (selection,)
-    if all(isinstance(s, (slice, int)) for s in sel) and len(sel) <= len(shape):
+    if len(sel) <= len(shape) and all(isinstance(s, slice) or is_integer(s) for s in sel):
         n = 1
         for s, dim in zip(sel, shape, strict=False):
             if isinstance(s, slice):
-                n *= len(range(*s.indices(dim)))
+                n *= len(slice_to_range(s, dim))
         return n * math.prod(shape[len(sel) :])
     return int(np.broadcast_to(np.empty((), dtype=np.uint8), shape)[selection].size)
 
