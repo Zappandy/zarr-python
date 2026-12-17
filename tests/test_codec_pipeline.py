@@ -112,6 +112,14 @@ async def test_read_returns_get_results(
         assert result["status"] == expected_status
 
 
+class _NoSyncIOStore(MemoryStore):
+    """A memory store without sync IO, so the fused pipeline takes its async path."""
+
+    @property
+    def _supports_sync_io(self) -> bool:
+        return False
+
+
 def _trace_copies_on_loop(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
     """Record, for each copy into a CPU buffer, whether it ran on the event loop."""
     copies_on_loop: list[bool] = []
@@ -138,14 +146,13 @@ def test_async_read_scatter_off_event_loop(
     Every sync-API call shares one event loop, so a copy on the loop thread
     serializes concurrent readers.
     """
-    # the fused pipeline reads in a worker thread when the store has sync IO,
-    # so turn that off to exercise its async paths
-    monkeypatch.setattr("zarr.abc.store._store_supports_sync_io", lambda store: False)
     # copies this small normally stay on the loop
     monkeypatch.setattr("zarr.core.chunk_utils._SCATTER_IN_THREAD_MIN_BYTES", 0)
 
+    # the fused pipeline reads in a worker thread when the store has sync IO,
+    # so use a store without it to exercise its async paths
     arr = zarr.create_array(
-        MemoryStore(),
+        _NoSyncIOStore(),
         shape=(8, 8),
         chunks=(2, 2) if sharded else (4, 4),
         shards=(4, 4) if sharded else None,
@@ -195,11 +202,10 @@ def test_scatter_cutoff_counts_selected_bytes(
     A column of a chunk at the cutoff is a small copy, so it stays on the loop;
     the whole chunk is copied in a thread.
     """
-    monkeypatch.setattr("zarr.abc.store._store_supports_sync_io", lambda store: False)
     # one chunk exactly at the cutoff; a column of it is 1/16 of that
     monkeypatch.setattr("zarr.core.chunk_utils._SCATTER_IN_THREAD_MIN_BYTES", 16 * 16 * 8)
 
-    arr = zarr.create_array(MemoryStore(), shape=(16, 16), chunks=(16, 16), dtype="float64")
+    arr = zarr.create_array(_NoSyncIOStore(), shape=(16, 16), chunks=(16, 16), dtype="float64")
     data = np.arange(256, dtype="float64").reshape(16, 16)
     arr[:] = data
     copies_on_loop = _trace_copies_on_loop(monkeypatch)
