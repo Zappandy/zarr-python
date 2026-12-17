@@ -112,34 +112,16 @@ async def test_read_returns_get_results(
         assert result["status"] == expected_status
 
 
-@pytest.mark.parametrize("sharded", [False, True], ids=["chunked", "sharded"])
-def test_async_read_scatter_off_event_loop(
-    pipeline_class: str, sharded: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The async read paths copy decoded chunks into the output off the event loop.
+class _NoSyncIOStore(MemoryStore):
+    """A memory store without sync IO, so the fused pipeline takes its async path."""
 
-    Every sync-API call shares one event loop, so a copy on the loop thread
-    serializes concurrent readers.
-    """
-    # the fused pipeline reads in a worker thread when the store has sync IO,
-    # so turn that off to exercise its async paths
-    monkeypatch.setattr("zarr.abc.store._store_supports_sync_io", lambda store: False)
-    # copies this small normally stay on the loop
-    monkeypatch.setattr("zarr.core.chunk_utils._SCATTER_IN_THREAD_MIN_BYTES", 0)
+    @property
+    def _supports_sync_io(self) -> bool:
+        return False
 
-    arr = zarr.create_array(
-        MemoryStore(),
-        shape=(8, 8),
-        chunks=(2, 2) if sharded else (4, 4),
-        shards=(4, 4) if sharded else None,
-        dtype="int64",
-        fill_value=-1,
-    )
-    data = np.arange(64, dtype="int64").reshape(8, 8)
-    arr[:4] = data[:4]
-    expected = data.copy()
-    expected[4:] = -1
 
+def _trace_copies_on_loop(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """Record, for each copy into a CPU buffer, whether it ran on the event loop."""
     copies_on_loop: list[bool] = []
     real_setitem = CPUNDBuffer.__setitem__
 
@@ -152,9 +134,88 @@ def test_async_read_scatter_off_event_loop(
         real_setitem(self, key, value)
 
     monkeypatch.setattr(CPUNDBuffer, "__setitem__", traced_setitem)
+    return copies_on_loop
+
+
+@pytest.mark.parametrize("sharded", [False, True], ids=["chunked", "sharded"])
+def test_async_read_scatter_off_event_loop(
+    pipeline_class: str, sharded: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The async read paths copy decoded chunks into the output off the event loop.
+
+    Every sync-API call shares one event loop, so a copy on the loop thread
+    serializes concurrent readers.
+    """
+    # copies this small normally stay on the loop
+    monkeypatch.setattr("zarr.core.chunk_utils._SCATTER_IN_THREAD_MIN_BYTES", 0)
+
+    # the fused pipeline reads in a worker thread when the store has sync IO,
+    # so use a store without it to exercise its async paths
+    arr = zarr.create_array(
+        _NoSyncIOStore(),
+        shape=(8, 8),
+        chunks=(2, 2) if sharded else (4, 4),
+        shards=(4, 4) if sharded else None,
+        dtype="int64",
+        fill_value=-1,
+    )
+    data = np.arange(64, dtype="int64").reshape(8, 8)
+    arr[:4] = data[:4]
+    expected = data.copy()
+    expected[4:] = -1
+
+    copies_on_loop = _trace_copies_on_loop(monkeypatch)
 
     np.testing.assert_array_equal(arr[:], expected)
     np.testing.assert_array_equal(arr[1:7, 3], expected[1:7, 3])
+    assert copies_on_loop
+    assert not any(copies_on_loop)
+
+
+@pytest.mark.parametrize(
+    ("shape", "selection", "expected"),
+    [
+        ((8, 8), (slice(None), slice(None)), 64),
+        ((8, 8), (slice(1, 7), 3), 6),
+        ((8, 8), (slice(None, None, 3),), 24),
+        ((8, 8), (np.array([0, 2, 5]), slice(0, 4)), 12),
+        ((8, 8), (np.array([0, 2]), np.array([1, 3])), 2),
+        ((8, 8), (Ellipsis, 0), 8),
+        ((8, 8), (slice(9, 12), slice(None)), 0),
+        ((8, 8), (np.int64(2), slice(None)), 8),
+        ((8, 8), np.ix_(np.array([0, 2, 5]), np.array([1, 3])), 6),
+        ((8, 8), (np.arange(8) % 2 == 0,), 32),
+    ],
+)
+def test_selection_size(shape: tuple[int, ...], selection: Any, expected: int) -> None:
+    from zarr.core.chunk_utils import _selection_size
+
+    assert _selection_size(shape, selection) == expected
+    assert np.empty(shape)[selection].size == expected
+
+
+def test_scatter_cutoff_counts_selected_bytes(
+    pipeline_class: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cutoff counts the bytes copied into the output, not the chunk size.
+
+    A column of a chunk at the cutoff is a small copy, so it stays on the loop;
+    the whole chunk is copied in a thread.
+    """
+    # one chunk exactly at the cutoff; a column of it is 1/16 of that
+    monkeypatch.setattr("zarr.core.chunk_utils._SCATTER_IN_THREAD_MIN_BYTES", 16 * 16 * 8)
+
+    arr = zarr.create_array(_NoSyncIOStore(), shape=(16, 16), chunks=(16, 16), dtype="float64")
+    data = np.arange(256, dtype="float64").reshape(16, 16)
+    arr[:] = data
+    copies_on_loop = _trace_copies_on_loop(monkeypatch)
+
+    np.testing.assert_array_equal(arr[:, 5], data[:, 5])
+    assert copies_on_loop
+    assert all(copies_on_loop)
+
+    copies_on_loop.clear()
+    np.testing.assert_array_equal(arr[:], data)
     assert copies_on_loop
     assert not any(copies_on_loop)
 
